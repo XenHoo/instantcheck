@@ -4938,7 +4938,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const clientIdRegex = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
       const defaultClientId = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
       
-      const lines = (rawText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').split(/\r?\n/).map(l => l.trim());
+      const lines = (rawText || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').split(/\\r?\\n/).map(l => l.trim());
       const results = [];
       const seen = new Set();
 
