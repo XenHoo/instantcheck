@@ -5411,6 +5411,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
+                  action: 'check_single_outlook',
                   email: item.email,
                   password: item.password,
                   refresh_token: item.refresh_token,
@@ -5775,7 +5776,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const data = await safeFetchJson('/api/mail/inbox', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: acc.email, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
+          body: JSON.stringify({ action: 'mail_inbox', email: acc.email, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
         });
 
         if (!data.ok) {
@@ -5826,7 +5827,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const data = await safeFetchJson('/api/mail/message', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: acc.email, message_id: msgId, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
+          body: JSON.stringify({ action: 'mail_message', email: acc.email, message_id: msgId, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
         });
 
         if (!data.ok) {
@@ -6812,7 +6813,7 @@ def index():
 
         if action == "mail_message" or "message_id" in payload:
             return api_mail_message()
-        elif action == "mail_inbox" or ("refresh_token" in payload and "email" not in payload and "password" not in payload):
+        elif action == "mail_inbox" or ("refresh_token" in payload and ("auth_mode" in payload or ("email" not in payload and "password" not in payload))):
             return api_mail_inbox()
         elif action == "check_single_outlook" or ("refresh_token" in payload and "email" in payload):
             return api_check_single_outlook()
