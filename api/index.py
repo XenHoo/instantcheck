@@ -414,7 +414,7 @@ def _imap_connect(email_addr: str, access_token: str, timeout: int = 15) -> imap
         imap = None
         try:
             imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=timeout)
-            auth_str = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+            auth_str = f"user={email_addr.strip()}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
             imap.authenticate("XOAUTH2", lambda _: auth_str)
             return imap
         except imaplib.IMAP4.error as e:
@@ -453,8 +453,8 @@ def _imap_check_latest(email_addr: str, access_token: str) -> Dict[str, Any]:
         uids = data[0].split()
         if not uids:
             return {"ok": True, "latest_subject": "(Inbox Kosong)", "latest_from": "-", "latest_date": "-"}
-        latest_uid = uids[-1]
-        typ, msg_data = imap.uid("fetch", latest_uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+        latest_uid = uids[-1].decode("ascii", errors="ignore") if isinstance(uids[-1], bytes) else str(uids[-1])
+        typ, msg_data = imap.uid("fetch", latest_uid, "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
         raw_hdr = b""
         if typ == "OK" and msg_data:
             for item in msg_data:
@@ -503,18 +503,24 @@ def _imap_fetch_inbox(email_addr: str, access_token: str, top: int = 40) -> Dict
         if not uids:
             return {"ok": True, "messages": []}
         limit = max(1, min(100, int(top or 40)))
-        selected_uids = list(reversed(uids[-limit:]))
-        uid_set = b",".join(selected_uids)
-        typ, fetched = imap.uid("fetch", uid_set, "(FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+        selected_uids = [u.decode("ascii", errors="ignore") if isinstance(u, bytes) else str(u) for u in reversed(uids[-limit:])]
+        selected_uids = [u for u in selected_uids if u.isdigit()]
+        if not selected_uids:
+            return {"ok": True, "messages": []}
+        uid_set = ",".join(selected_uids)
+        typ, fetched = imap.uid("fetch", uid_set, "(UID FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
         if typ != "OK" or not fetched:
             return {"ok": True, "messages": []}
 
         parsed_by_uid: Dict[str, Dict[str, Any]] = {}
-        for item in fetched:
+        for idx, item in enumerate(fetched):
             if not isinstance(item, tuple) or len(item) < 2:
                 continue
             meta_bytes, raw_hdr = item[0], item[1]
             meta_str = meta_bytes.decode("utf-8", errors="replace") if isinstance(meta_bytes, bytes) else str(meta_bytes)
+            # Some IMAP servers put UID or FLAGS in the trailing bytes right after the tuple
+            if idx + 1 < len(fetched) and isinstance(fetched[idx + 1], bytes):
+                meta_str += " " + fetched[idx + 1].decode("utf-8", errors="replace")
             uid_m = re.search(r"UID\s+(\d+)", meta_str)
             if not uid_m:
                 continue
@@ -544,8 +550,7 @@ def _imap_fetch_inbox(email_addr: str, access_token: str, top: int = 40) -> Dict
             }
 
         messages = []
-        for u in selected_uids:
-            u_str = u.decode("ascii", errors="ignore") if isinstance(u, bytes) else str(u)
+        for u_str in selected_uids:
             if u_str in parsed_by_uid:
                 messages.append(parsed_by_uid[u_str])
         return {"ok": True, "messages": messages}
@@ -567,7 +572,7 @@ def _imap_fetch_message(email_addr: str, access_token: str, uid: str) -> Dict[st
         typ, _ = imap.select("INBOX", readonly=True)
         if typ != "OK":
             return {"ok": False, "error": "Gagal membuka folder INBOX via IMAP"}
-        typ, fetched = imap.uid("fetch", str(uid).encode("ascii"), "(RFC822)")
+        typ, fetched = imap.uid("fetch", str(uid), "(RFC822)")
         raw_msg = b""
         if typ == "OK" and fetched:
             for item in fetched:
