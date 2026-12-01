@@ -13,6 +13,11 @@ import base64
 import struct
 import time
 import ipaddress
+import imaplib
+import threading
+import email as email_lib
+from email.header import decode_header
+from email.utils import parseaddr, parsedate_to_datetime
 from datetime import timezone
 from typing import Dict, Any, Tuple, Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -181,6 +186,70 @@ DEFAULT_CLIENT_ID = "9e5f94bc-e8a4-4e73-b8be-63364c29d753"
 INBOX_MESSAGES_URL = "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages"
 SINGLE_MESSAGE_URL = "https://graph.microsoft.com/v1.0/me/messages"
 TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+TOKEN_URLS = [
+    "https://login.microsoftonline.com/consumers/oauth2/v2.0/token",
+    "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    "https://login.live.com/oauth20_token.srf",
+]
+IMAP_HOST = "outlook.office365.com"
+IMAP_PORT = 993
+
+# In-memory access_token cache to prevent 429 rate-limits, Vercel timeouts, and unnecessary token rotation
+_TOKEN_CACHE: Dict[str, Dict[str, Any]] = {}
+_TOKEN_CACHE_LOCK = threading.Lock()
+
+def _token_cache_key(refresh_token: str, client_id: str, force_mode: Optional[str]) -> str:
+    h = hashlib.sha256(refresh_token.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    return f"{h}:{client_id}:{force_mode or 'auto'}"
+
+def _get_cached_token(refresh_token: str, client_id: str, force_mode: Optional[str]) -> Optional[Tuple[str, str, str]]:
+    now = time.time()
+    key = _token_cache_key(refresh_token, client_id, force_mode)
+    with _TOKEN_CACHE_LOCK:
+        entry = _TOKEN_CACHE.get(key)
+        if entry and entry.get("expires_at", 0) > now:
+            return entry["access_token"], entry["refresh_token"], entry["mode"]
+        if entry:
+            _TOKEN_CACHE.pop(key, None)
+    return None
+
+def _set_cached_token(refresh_token: str, client_id: str, force_mode: Optional[str], access_token: str, new_refresh_token: str, mode: str, expires_in: int = 3600) -> None:
+    ttl = max(60, min(int(expires_in or 3600) - 180, 2700))
+    now = time.time()
+    entry = {
+        "access_token": access_token,
+        "refresh_token": new_refresh_token or refresh_token,
+        "mode": mode,
+        "expires_at": now + ttl,
+    }
+    with _TOKEN_CACHE_LOCK:
+        if len(_TOKEN_CACHE) > 500:
+            # Evict expired entries first, then oldest
+            expired = [k for k, v in _TOKEN_CACHE.items() if v.get("expires_at", 0) <= now]
+            for k in expired:
+                _TOKEN_CACHE.pop(k, None)
+            if len(_TOKEN_CACHE) > 500:
+                _TOKEN_CACHE.clear()
+        for rt_val in {refresh_token, new_refresh_token or refresh_token}:
+            for fm in {force_mode, mode, None}:
+                _TOKEN_CACHE[_token_cache_key(rt_val, client_id, fm)] = entry
+
+def _invalidate_cached_token(refresh_token: str, client_id: str) -> None:
+    with _TOKEN_CACHE_LOCK:
+        for fm in (None, "graph", "imap"):
+            _TOKEN_CACHE.pop(_token_cache_key(refresh_token, client_id, fm), None)
+
+def _sanitize_refresh_token(raw_token: str) -> str:
+    tok = re.sub(r"[\u200b\u200c\u200d\ufeff\r\n]+", "", (raw_token or "")).strip()
+    if not tok:
+        return ""
+    # Defensive extraction if a full email:pass:M....:client_id line was passed as token
+    if (":" in tok or "|" in tok) and "M." in tok:
+        for part in re.split(r"[:|\s;]+", tok):
+            part = part.strip()
+            if part.startswith("M.") and len(part) > 30:
+                return part
+    return tok
 
 ERROR_MESSAGES = {
     "AADSTS70000": "Token tidak valid, kedaluwarsa, atau rusak.",
@@ -256,35 +325,359 @@ KNOWN_CLIENT_IDS = [
     "00000002-0000-0ff1-ce00-000000000000", # Office 365 Exchange Online
 ]
 
-def get_access_token(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Exchange refresh_token for access_token with auto-scope fallback, retries, and token rotation capture.
-    Returns: (access_token, new_refresh_token, error_message)
+def _decode_mime_header(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        parts = decode_header(value)
+        decoded = []
+        for text_part, charset in parts:
+            if isinstance(text_part, bytes):
+                enc = charset or "utf-8"
+                try:
+                    decoded.append(text_part.decode(enc, errors="replace"))
+                except Exception:
+                    decoded.append(text_part.decode("utf-8", errors="replace"))
+            else:
+                decoded.append(str(text_part))
+        return "".join(decoded).strip()
+    except Exception:
+        return str(value).strip()
+
+def _format_relative_time(dt_obj: Optional[datetime.datetime], fallback: str = "") -> str:
+    if not dt_obj:
+        return fallback
+    try:
+        if dt_obj.tzinfo is None:
+            dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+        now = datetime.datetime.now(timezone.utc)
+        diff = now - dt_obj.astimezone(timezone.utc)
+        secs = diff.total_seconds()
+        if secs < 60:
+            return "Baru saja"
+        if secs < 3600:
+            return f"{max(1, int(secs // 60))}m lalu"
+        if secs < 86400:
+            return f"{int(secs // 3600)}h lalu"
+        if diff.days == 1:
+            return "Kemarin"
+        if diff.days < 7:
+            return f"{diff.days}d lalu"
+        return dt_obj.strftime("%d %b %Y")
+    except Exception:
+        return fallback
+
+def _extract_email_body(msg) -> Tuple[str, str]:
+    html_body = ""
+    text_body = ""
+    try:
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = (part.get_content_type() or "").lower()
+                cdisp = str(part.get("Content-Disposition") or "").lower()
+                if "attachment" in cdisp:
+                    continue
+                payload = part.get_payload(decode=True)
+                if payload is None:
+                    continue
+                charset = part.get_content_charset() or "utf-8"
+                try:
+                    decoded = payload.decode(charset, errors="replace")
+                except Exception:
+                    decoded = payload.decode("utf-8", errors="replace")
+                if ctype == "text/html" and not html_body:
+                    html_body = decoded
+                elif ctype == "text/plain" and not text_body:
+                    text_body = decoded
+        else:
+            payload = msg.get_payload(decode=True)
+            if payload is not None:
+                charset = msg.get_content_charset() or "utf-8"
+                try:
+                    decoded = payload.decode(charset, errors="replace")
+                except Exception:
+                    decoded = payload.decode("utf-8", errors="replace")
+                ctype = (msg.get_content_type() or "").lower()
+                if ctype == "text/html":
+                    html_body = decoded
+                else:
+                    text_body = decoded
+    except Exception:
+        pass
+    if html_body:
+        return html_body, "html"
+    return text_body, "text"
+
+def _imap_connect(email_addr: str, access_token: str, timeout: int = 15) -> imaplib.IMAP4_SSL:
+    last_exc = None
+    for attempt in range(2):
+        imap = None
+        try:
+            imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=timeout)
+            auth_str = f"user={email_addr}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+            imap.authenticate("XOAUTH2", lambda _: auth_str)
+            return imap
+        except imaplib.IMAP4.error as e:
+            if imap is not None:
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+            # Auth failure should not be blindly retried with the same bad token
+            raise e
+        except Exception as e:
+            last_exc = e
+            if imap is not None:
+                try:
+                    imap.logout()
+                except Exception:
+                    pass
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            raise last_exc
+    raise last_exc
+
+def _imap_check_latest(email_addr: str, access_token: str) -> Dict[str, Any]:
+    if not email_addr or "@" not in email_addr:
+        return {"ok": False, "error": "Email diperlukan untuk koneksi IMAP"}
+    imap = None
+    try:
+        imap = _imap_connect(email_addr, access_token, timeout=15)
+        typ, _ = imap.select("INBOX", readonly=True)
+        if typ != "OK":
+            return {"ok": True, "latest_subject": "(Mailbox Connected)", "latest_from": "-", "latest_date": "-"}
+        typ, data = imap.uid("search", None, "ALL")
+        if typ != "OK" or not data or not data[0]:
+            return {"ok": True, "latest_subject": "(Inbox Kosong)", "latest_from": "-", "latest_date": "-"}
+        uids = data[0].split()
+        if not uids:
+            return {"ok": True, "latest_subject": "(Inbox Kosong)", "latest_from": "-", "latest_date": "-"}
+        latest_uid = uids[-1]
+        typ, msg_data = imap.uid("fetch", latest_uid, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+        raw_hdr = b""
+        if typ == "OK" and msg_data:
+            for item in msg_data:
+                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                    raw_hdr = item[1]
+                    break
+        msg = email_lib.message_from_bytes(raw_hdr) if raw_hdr else None
+        subj = _decode_mime_header(msg.get("Subject", "")) if msg else ""
+        from_raw = _decode_mime_header(msg.get("From", "")) if msg else ""
+        sender_name, sender_addr = parseaddr(from_raw)
+        date_raw = msg.get("Date", "") if msg else ""
+        latest_date = ""
+        try:
+            dt = parsedate_to_datetime(date_raw)
+            latest_date = dt.strftime("%Y-%m-%d")
+        except Exception:
+            latest_date = (date_raw or "")[:10]
+        return {
+            "ok": True,
+            "latest_subject": subj or "(Tanpa Subjek)",
+            "latest_from": sender_name or sender_addr or "Unknown",
+            "latest_date": latest_date or "-",
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"IMAP auth gagal: {str(e)[:80]}"}
+    finally:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+
+def _imap_fetch_inbox(email_addr: str, access_token: str, top: int = 40) -> Dict[str, Any]:
+    if not email_addr or "@" not in email_addr:
+        return {"ok": False, "error": "Email diperlukan untuk membaca inbox via IMAP", "messages": []}
+    imap = None
+    try:
+        imap = _imap_connect(email_addr, access_token, timeout=20)
+        typ, _ = imap.select("INBOX", readonly=True)
+        if typ != "OK":
+            return {"ok": False, "error": "Gagal membuka folder INBOX via IMAP", "messages": []}
+        typ, data = imap.uid("search", None, "ALL")
+        if typ != "OK" or not data or not data[0]:
+            return {"ok": True, "messages": []}
+        uids = data[0].split()
+        if not uids:
+            return {"ok": True, "messages": []}
+        limit = max(1, min(100, int(top or 40)))
+        selected_uids = list(reversed(uids[-limit:]))
+        uid_set = b",".join(selected_uids)
+        typ, fetched = imap.uid("fetch", uid_set, "(FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)])")
+        if typ != "OK" or not fetched:
+            return {"ok": True, "messages": []}
+
+        parsed_by_uid: Dict[str, Dict[str, Any]] = {}
+        for item in fetched:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta_bytes, raw_hdr = item[0], item[1]
+            meta_str = meta_bytes.decode("utf-8", errors="replace") if isinstance(meta_bytes, bytes) else str(meta_bytes)
+            uid_m = re.search(r"UID\s+(\d+)", meta_str)
+            if not uid_m:
+                continue
+            uid_str = uid_m.group(1)
+            is_read = "\\Seen" in meta_str
+            msg = email_lib.message_from_bytes(raw_hdr) if isinstance(raw_hdr, bytes) else email_lib.message_from_string(str(raw_hdr))
+            subj = _decode_mime_header(msg.get("Subject", "")) or "(Tanpa Subjek)"
+            from_raw = _decode_mime_header(msg.get("From", ""))
+            sender_name, sender_addr = parseaddr(from_raw)
+            date_raw = msg.get("Date", "")
+            dt_obj = None
+            raw_iso = date_raw
+            try:
+                dt_obj = parsedate_to_datetime(date_raw)
+                raw_iso = dt_obj.astimezone(timezone.utc).isoformat()
+            except Exception:
+                pass
+            parsed_by_uid[uid_str] = {
+                "id": f"imap:{uid_str}",
+                "subject": subj,
+                "sender_name": sender_name or sender_addr or "Unknown",
+                "sender_email": sender_addr or "",
+                "preview": "",
+                "time_display": _format_relative_time(dt_obj, (date_raw or "")[:16]),
+                "raw_date": raw_iso,
+                "is_read": is_read,
+            }
+
+        messages = []
+        for u in selected_uids:
+            u_str = u.decode("ascii", errors="ignore") if isinstance(u, bytes) else str(u)
+            if u_str in parsed_by_uid:
+                messages.append(parsed_by_uid[u_str])
+        return {"ok": True, "messages": messages}
+    except Exception as e:
+        return {"ok": False, "error": f"Gagal memuat inbox IMAP: {str(e)[:80]}", "messages": []}
+    finally:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+
+def _imap_fetch_message(email_addr: str, access_token: str, uid: str) -> Dict[str, Any]:
+    if not email_addr or "@" not in email_addr:
+        return {"ok": False, "error": "Email diperlukan untuk membaca surat via IMAP"}
+    imap = None
+    try:
+        imap = _imap_connect(email_addr, access_token, timeout=25)
+        typ, _ = imap.select("INBOX", readonly=True)
+        if typ != "OK":
+            return {"ok": False, "error": "Gagal membuka folder INBOX via IMAP"}
+        typ, fetched = imap.uid("fetch", str(uid).encode("ascii"), "(RFC822)")
+        raw_msg = b""
+        if typ == "OK" and fetched:
+            for item in fetched:
+                if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+                    raw_msg = item[1]
+                    break
+        if not raw_msg:
+            return {"ok": False, "error": "Surat tidak ditemukan di IMAP"}
+        msg = email_lib.message_from_bytes(raw_msg)
+        subj = _decode_mime_header(msg.get("Subject", "")) or "(Tanpa Subjek)"
+        from_raw = _decode_mime_header(msg.get("From", ""))
+        sender_name, sender_addr = parseaddr(from_raw)
+        sender_str = f"{sender_name} <{sender_addr}>" if sender_name and sender_addr else (sender_addr or from_raw or "Unknown")
+        to_raw = _decode_mime_header(msg.get("To", ""))
+        date_raw = msg.get("Date", "")
+        formatted_date = date_raw
+        try:
+            dt = parsedate_to_datetime(date_raw)
+            formatted_date = dt.strftime("%d %b %Y, %H:%M")
+        except Exception:
+            pass
+        body_content, body_type = _extract_email_body(msg)
+        return {
+            "ok": True,
+            "id": f"imap:{uid}",
+            "subject": subj,
+            "from": sender_str,
+            "to": to_raw,
+            "date": formatted_date,
+            "body": body_content,
+            "body_type": body_type,
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"Gagal memuat surat IMAP: {str(e)[:80]}"}
+    finally:
+        if imap is not None:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+
+def get_access_token_with_mode(
+    refresh_token: str,
+    client_id: str = DEFAULT_CLIENT_ID,
+    proxy: Optional[str] = None,
+    force_mode: Optional[str] = None,
+    bypass_cache: bool = False
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Exchange refresh_token for access_token across consumers/common/live endpoints and Graph/IMAP scopes.
+    Returns: (access_token, new_refresh_token, mode ['graph'|'imap'], error_message)
     """
-    refresh_token = (refresh_token or "").strip()
+    refresh_token = _sanitize_refresh_token(refresh_token)
     if not refresh_token:
-        return None, None, "Token kosong"
+        return None, None, None, "Token kosong"
 
     client_id = (client_id or "").strip() or DEFAULT_CLIENT_ID
+    if not bypass_cache:
+        cached = _get_cached_token(refresh_token, client_id, force_mode)
+        if cached:
+            return cached[0], cached[1], cached[2], None
+
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
-    # Candidate client IDs to try (user's client_id first, then known fallbacks if client_id error)
     client_ids_to_try = [client_id]
     for cid in KNOWN_CLIENT_IDS:
         if cid not in client_ids_to_try:
             client_ids_to_try.append(cid)
 
-    for cid in client_ids_to_try[:2]: # Test user's client_id and 1 top fallback if needed
-        # Always request Graph Mail.Read scope FIRST so token audience matches graph.microsoft.com
-        payloads = [
-            {"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token, "scope": "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.ReadWrite offline_access"},
-            {"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token, "scope": "https://graph.microsoft.com/Mail.Read offline_access"},
-            {"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token}
+    graph_attempts = [
+        ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Read offline_access", "graph"),
+        ("https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Read offline_access", "graph"),
+        ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", None, "auto"),
+        ("https://login.microsoftonline.com/common/oauth2/v2.0/token", None, "auto"),
+    ]
+    imap_attempts = [
+        ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+        ("https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+        ("https://login.live.com/oauth20_token.srf", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+        ("https://login.live.com/oauth20_token.srf", None, "imap"),
+    ]
+
+    if force_mode == "imap":
+        plan = imap_attempts
+    elif force_mode == "graph":
+        plan = graph_attempts
+    else:
+        # Interleave consumers Graph & consumers IMAP first so both Graph and Thunderbird/IMAP tokens resolve in 1-2 requests
+        plan = [
+            ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Read offline_access", "graph"),
+            ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+            ("https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Read offline_access", "graph"),
+            ("https://login.microsoftonline.com/common/oauth2/v2.0/token", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+            ("https://login.microsoftonline.com/consumers/oauth2/v2.0/token", None, "auto"),
+            ("https://login.microsoftonline.com/common/oauth2/v2.0/token", None, "auto"),
+            ("https://login.live.com/oauth20_token.srf", "https://outlook.office.com/IMAP.AccessAsUser.All offline_access", "imap"),
+            ("https://login.live.com/oauth20_token.srf", None, "imap"),
         ]
 
-        for data in payloads:
-            for attempt in range(2): # Up to 2 attempts for transient errors
+    last_err = "Email / Token Invalid atau Kedaluwarsa"
+
+    for cid in client_ids_to_try[:2]:
+        try_next_cid = False
+        for token_url, scope_val, hint_mode in plan:
+            data = {"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token}
+            if scope_val:
+                data["scope"] = scope_val
+
+            for attempt in range(2):
                 try:
-                    r = requests.post(TOKEN_URL, data=data, proxies=proxies, timeout=15)
+                    r = requests.post(token_url, data=data, proxies=proxies, timeout=8)
                     try:
                         res_json = r.json()
                     except Exception:
@@ -293,35 +686,59 @@ def get_access_token(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, pro
                     if r.status_code == 200:
                         access_token = res_json.get("access_token")
                         new_refresh_token = res_json.get("refresh_token") or refresh_token
+                        expires_in = res_json.get("expires_in") or 3600
                         if access_token:
-                            return access_token, new_refresh_token, None
+                            resolved_mode = hint_mode
+                            if resolved_mode == "auto":
+                                ret_scope = str(res_json.get("scope") or "").lower()
+                                if "imap" in ret_scope or "outlook.office.com" in ret_scope:
+                                    resolved_mode = "imap"
+                                else:
+                                    resolved_mode = "graph"
+                            _set_cached_token(refresh_token, cid, force_mode, access_token, new_refresh_token, resolved_mode, expires_in)
+                            return access_token, new_refresh_token, resolved_mode, None
 
-                    err_desc = res_json.get("error_description") or res_json.get("error") or r.text[:120]
-                    
-                    # Permanent auth failures - no need to retry this payload
-                    if any(term in err_desc.lower() for term in ["aadsts700082", "expired", "revoked", "invalid_grant", "invalid_token", "idx14100", "invalidauthenticationtoken"]):
-                        return None, None, "Email / Token Invalid atau Kedaluwarsa"
-                    
-                    # If scope parameter was rejected, break to next payload without scope
-                    if "scope" in err_desc.lower() and "scope" in data:
+                    err_code = str(res_json.get("error") or "")
+                    err_desc = str(res_json.get("error_description") or err_code or r.text[:140])
+                    err_lower = f"{err_code} {err_desc}".lower()
+
+                    # Definite permanent token expiration/revocation (not a scope/endpoint mismatch)
+                    if any(term in err_lower for term in ["aadsts700082", "aadsts50173", "aadsts50076", "aadsts50079", "revoked", "expired due to inactivity"]):
+                        return None, None, None, "Email / Token Invalid atau Kedaluwarsa"
+
+                    # Client ID mismatch -> move to next candidate client_id
+                    if any(term in err_lower for term in ["aadsts700016", "aadsts700038", "unauthorized_client"]):
+                        try_next_cid = True
                         break
 
-                    # If client id error, break to try next client id
-                    if "aadsts700016" in err_desc.lower() or "aadsts700038" in err_desc.lower():
-                        break
-
-                    # If rate limited (429) or 503, wait briefly
-                    if r.status_code in [429, 503]:
-                        time.sleep(1.0)
+                    # Rate limit / transient server error -> brief retry
+                    if r.status_code in [429, 503, 504]:
+                        time.sleep(0.6)
                         continue
+
+                    # Any other 400/401 (e.g. AADSTS70000, invalid_grant for wrong scope/endpoint) -> try next endpoint/scope
+                    last_err = err_desc.splitlines()[0][:120]
+                    break
 
                 except Exception as e:
                     if attempt == 0:
-                        time.sleep(0.5)
+                        time.sleep(0.3)
                         continue
-                    return None, None, f"Network/Proxy error: {str(e)[:60]}"
+                    last_err = f"Network/Proxy error: {str(e)[:60]}"
+                    break
 
-    return None, None, "Email / Token Invalid atau Kedaluwarsa"
+            if try_next_cid:
+                break
+
+        if not try_next_cid:
+            break
+
+    return None, None, None, last_err or "Email / Token Invalid atau Kedaluwarsa"
+
+def get_access_token(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Backward-compatible wrapper returning (access_token, new_refresh_token, error_message)."""
+    access_token, new_refresh_token, _, err = get_access_token_with_mode(refresh_token, client_id, proxy)
+    return access_token, new_refresh_token, err
 
 def check_outlook_account(email: str, password: str, refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None) -> Dict[str, Any]:
     out = {
@@ -337,13 +754,35 @@ def check_outlook_account(email: str, password: str, refresh_token: str, client_
         "latest_date": "",
         "error": "Email / Token Invalid atau Kedaluwarsa"
     }
-    access_token, new_refresh_token, err = get_access_token(refresh_token, client_id, proxy)
+    access_token, new_refresh_token, mode, err = get_access_token_with_mode(refresh_token, client_id, proxy)
     if not access_token:
         out["error"] = err or "Email / Token Invalid atau Kedaluwarsa"
         return out
 
     if new_refresh_token:
         out["refresh_token"] = new_refresh_token
+    out["auth_mode"] = mode or "graph"
+
+    if mode == "imap":
+        imap_res = _imap_check_latest(email, access_token)
+        if not imap_res.get("ok"):
+            _invalidate_cached_token(out["refresh_token"], client_id)
+            fresh_tok, fresh_rt, _, _ = get_access_token_with_mode(out["refresh_token"], client_id, proxy, force_mode="imap", bypass_cache=True)
+            if fresh_tok:
+                if fresh_rt:
+                    out["refresh_token"] = fresh_rt
+                imap_res = _imap_check_latest(email, fresh_tok)
+        if imap_res.get("ok"):
+            out["latest_subject"] = imap_res.get("latest_subject", "(Mailbox Connected)")
+            out["latest_from"] = imap_res.get("latest_from", "-")
+            out["latest_date"] = imap_res.get("latest_date", "-")
+        else:
+            out["latest_subject"] = "(Mailbox Connected)"
+        out["ok"] = True
+        out["status"] = "LIVE"
+        out["auth_mode"] = "imap"
+        out["error"] = ""
+        return out
 
     headers = {"Authorization": f"Bearer {access_token}", "Prefer": 'outlook.body-content-type="text"'}
     proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -387,13 +826,29 @@ def check_outlook_account(email: str, password: str, refresh_token: str, client_
             out["error"] = ""
             return out
         else:
+            # Graph failed (e.g. token is IMAP-only), try IMAP check if email is known
+            if out["email"] and "@" in out["email"]:
+                imap_tok, imap_rt, _, _ = get_access_token_with_mode(out["refresh_token"], client_id, proxy, force_mode="imap")
+                if imap_tok:
+                    if imap_rt:
+                        out["refresh_token"] = imap_rt
+                    imap_res = _imap_check_latest(out["email"], imap_tok)
+                    if imap_res.get("ok"):
+                        out["latest_subject"] = imap_res.get("latest_subject", "(Mailbox Connected)")
+                        out["latest_from"] = imap_res.get("latest_from", "-")
+                        out["latest_date"] = imap_res.get("latest_date", "-")
+                        out["ok"] = True
+                        out["status"] = "LIVE"
+                        out["auth_mode"] = "imap"
+                        out["error"] = ""
+                        return out
             # If access token was valid, mark LIVE even if mailbox is initializing
             out["ok"] = True
             out["status"] = "LIVE"
             out["latest_subject"] = "(Mailbox Connected)"
             out["error"] = ""
             return out
-    except Exception as e:
+    except Exception:
         # Access token was already confirmed valid from Microsoft!
         out["ok"] = True
         out["status"] = "LIVE"
@@ -401,10 +856,28 @@ def check_outlook_account(email: str, password: str, refresh_token: str, client_
         out["error"] = ""
         return out
 
-def fetch_inbox_messages(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None, top: int = 50) -> Dict[str, Any]:
-    access_token, _, err = get_access_token(refresh_token, client_id, proxy)
+def fetch_inbox_messages(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None, top: int = 50, email: str = "", auth_mode: str = "") -> Dict[str, Any]:
+    force_mode = auth_mode if auth_mode in ("graph", "imap") else None
+    access_token, new_refresh_token, mode, err = get_access_token_with_mode(refresh_token, client_id, proxy, force_mode=force_mode)
+    if not access_token and force_mode:
+        # Fallback to auto-detect if cached auth_mode stopped working
+        access_token, new_refresh_token, mode, err = get_access_token_with_mode(refresh_token, client_id, proxy, force_mode=None, bypass_cache=True)
     if not access_token:
         return {"ok": False, "error": err or "Email / Token Invalid atau Kedaluwarsa", "messages": []}
+
+    active_rt = new_refresh_token or refresh_token
+
+    if mode == "imap":
+        res = _imap_fetch_inbox(email, access_token, top=top)
+        if not res.get("ok"):
+            _invalidate_cached_token(active_rt, client_id)
+            fresh_tok, fresh_rt, _, _ = get_access_token_with_mode(active_rt, client_id, proxy, force_mode="imap", bypass_cache=True)
+            if fresh_tok:
+                active_rt = fresh_rt or active_rt
+                res = _imap_fetch_inbox(email, fresh_tok, top=top)
+        res["refresh_token"] = active_rt
+        res["auth_mode"] = "imap"
+        return res
 
     headers = {"Authorization": f"Bearer {access_token}"}
     proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -417,10 +890,27 @@ def fetch_inbox_messages(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID,
     try:
         # Check inbox folder first, then all messages
         r = requests.get(INBOX_MESSAGES_URL, headers=headers, params=params, proxies=proxies, timeout=15)
+        if r.status_code == 401:
+            # Cached token might have just expired: refresh once and retry
+            _invalidate_cached_token(active_rt, client_id)
+            fresh_tok, fresh_rt, _, _ = get_access_token_with_mode(active_rt, client_id, proxy, force_mode="graph", bypass_cache=True)
+            if fresh_tok:
+                active_rt = fresh_rt or active_rt
+                headers = {"Authorization": f"Bearer {fresh_tok}"}
+                r = requests.get(INBOX_MESSAGES_URL, headers=headers, params=params, proxies=proxies, timeout=15)
         if r.status_code != 200:
             r = requests.get(SINGLE_MESSAGE_URL, headers=headers, params=params, proxies=proxies, timeout=15)
-        
+
         if r.status_code != 200:
+            # Fallback to IMAP XOAUTH2 if Graph API rejected the token
+            if email and "@" in email:
+                imap_tok, imap_rt, _, _ = get_access_token_with_mode(active_rt, client_id, proxy, force_mode="imap")
+                if imap_tok:
+                    active_rt = imap_rt or active_rt
+                    res = _imap_fetch_inbox(email, imap_tok, top=top)
+                    res["refresh_token"] = active_rt
+                    res["auth_mode"] = "imap"
+                    return res
             err_text = r.text
             if "InvalidAuthenticationToken" in err_text or "IDX14100" in err_text or "CompactToken" in err_text or r.status_code == 401:
                 return {"ok": False, "error": "Email / Token Invalid atau Kedaluwarsa", "messages": []}
@@ -438,22 +928,7 @@ def fetch_inbox_messages(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID,
             time_display = raw_dt[:10]
             try:
                 dt = datetime.datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
-                now = datetime.datetime.now(timezone.utc)
-                diff = now - dt
-                if diff.total_seconds() < 60:
-                    time_display = "Baru saja"
-                elif diff.total_seconds() < 3600:
-                    mins = max(1, int(diff.total_seconds() // 60))
-                    time_display = f"{mins}m lalu"
-                elif diff.total_seconds() < 86400:
-                    hrs = int(diff.total_seconds() // 3600)
-                    time_display = f"{hrs}h lalu"
-                elif diff.days == 1:
-                    time_display = "Kemarin"
-                elif diff.days < 7:
-                    time_display = f"{diff.days}d lalu"
-                else:
-                    time_display = dt.strftime("%d %b %Y")
+                time_display = _format_relative_time(dt, raw_dt[:10])
             except Exception:
                 pass
 
@@ -468,15 +943,33 @@ def fetch_inbox_messages(refresh_token: str, client_id: str = DEFAULT_CLIENT_ID,
                 "is_read": item.get("isRead", True)
             })
 
-        return {"ok": True, "messages": messages}
+        return {"ok": True, "messages": messages, "refresh_token": active_rt, "auth_mode": "graph"}
     except Exception as e:
         return {"ok": False, "error": str(e), "messages": []}
 
-def fetch_message_detail(message_id: str, refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None) -> Dict[str, Any]:
-    access_token, _, err = get_access_token(refresh_token, client_id, proxy)
+def fetch_message_detail(message_id: str, refresh_token: str, client_id: str = DEFAULT_CLIENT_ID, proxy: Optional[str] = None, email: str = "", auth_mode: str = "") -> Dict[str, Any]:
+    if str(message_id or "").startswith("imap:"):
+        uid = str(message_id).split(":", 1)[1]
+        imap_tok, new_rt, _, err = get_access_token_with_mode(refresh_token, client_id, proxy, force_mode="imap")
+        if not imap_tok:
+            return {"ok": False, "error": err or "Email / Token Invalid atau Kedaluwarsa"}
+        active_rt = new_rt or refresh_token
+        res = _imap_fetch_message(email, imap_tok, uid)
+        if not res.get("ok"):
+            _invalidate_cached_token(active_rt, client_id)
+            fresh_tok, fresh_rt, _, _ = get_access_token_with_mode(active_rt, client_id, proxy, force_mode="imap", bypass_cache=True)
+            if fresh_tok:
+                active_rt = fresh_rt or active_rt
+                res = _imap_fetch_message(email, fresh_tok, uid)
+        res["refresh_token"] = active_rt
+        res["auth_mode"] = "imap"
+        return res
+
+    access_token, new_rt, _, err = get_access_token_with_mode(refresh_token, client_id, proxy, force_mode="graph")
     if not access_token:
         return {"ok": False, "error": err or "Email / Token Invalid atau Kedaluwarsa"}
 
+    active_rt = new_rt or refresh_token
     headers = {"Authorization": f"Bearer {access_token}"}
     proxies = {"http": proxy, "https": proxy} if proxy else None
     url = f"{SINGLE_MESSAGE_URL}/{message_id}"
@@ -484,6 +977,13 @@ def fetch_message_detail(message_id: str, refresh_token: str, client_id: str = D
 
     try:
         r = requests.get(url, headers=headers, params=params, proxies=proxies, timeout=25)
+        if r.status_code == 401:
+            _invalidate_cached_token(active_rt, client_id)
+            fresh_tok, fresh_rt, _, _ = get_access_token_with_mode(active_rt, client_id, proxy, force_mode="graph", bypass_cache=True)
+            if fresh_tok:
+                active_rt = fresh_rt or active_rt
+                headers = {"Authorization": f"Bearer {fresh_tok}"}
+                r = requests.get(url, headers=headers, params=params, proxies=proxies, timeout=25)
         if r.status_code != 200:
             if "InvalidAuthenticationToken" in r.text or "IDX14100" in r.text or "CompactToken" in r.text or r.status_code == 401:
                 return {"ok": False, "error": "Email / Token Invalid atau Kedaluwarsa"}
@@ -516,7 +1016,9 @@ def fetch_message_detail(message_id: str, refresh_token: str, client_id: str = D
             "to": to_str,
             "date": formatted_date,
             "body": body_content,
-            "body_type": body_type
+            "body_type": body_type,
+            "refresh_token": active_rt,
+            "auth_mode": "graph"
         }
     except Exception as e:
         return {"ok": False, "error": str(e)}
@@ -4406,13 +4908,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     async function safeFetchJson(url, options = {}) {
-      const res = await fetch(url, options);
-      const text = await res.text();
-      try {
-        return JSON.parse(text);
-      } catch (e) {
-        throw new Error(`Invalid response (${res.status}): ` + (text.slice(0, 120).replace(/<[^>]+>/g, '').trim() || 'Internal error'));
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, options);
+          if ([502, 503, 504].includes(res.status) && attempt === 0) {
+            await new Promise(r => setTimeout(r, 800));
+            continue;
+          }
+          const text = await res.text();
+          try {
+            return JSON.parse(text);
+          } catch (e) {
+            throw new Error(`Invalid response (${res.status}): ` + (text.slice(0, 120).replace(/<[^>]+>/g, '').trim() || 'Internal error'));
+          }
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise(r => setTimeout(r, 800));
+            continue;
+          }
+        }
       }
+      throw lastErr || new Error('Network error');
     }
 
     function parseOutlookLinesJS(rawText) {
@@ -4420,7 +4938,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const clientIdRegex = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
       const defaultClientId = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
       
-      const lines = (rawText || '').split(String.fromCharCode(10)).map(l => l.trim());
+      const lines = (rawText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').split(/\r?\n/).map(l => l.trim());
       const results = [];
       const seen = new Set();
 
@@ -4436,7 +4954,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         } else if (line.includes('\t')) {
           parts = line.split('\t').map(p => p.trim()).filter(p => p);
         } else {
-          parts = line.split(/[\s;]+/).map(p => p.trim()).filter(p => p);
+          parts = line.split(/[:;\s]+/).map(p => p.trim()).filter(p => p);
         }
 
         if (!parts.length) continue;
@@ -5252,15 +5770,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const data = await safeFetchJson('/api/mail/inbox', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ refresh_token: acc.refresh_token, client_id: acc.client_id })
+          body: JSON.stringify({ email: acc.email, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
         });
 
         if (!data.ok) {
-          let errDesc = 'Email / Token Invalid atau Kedaluwarsa';
+          let errDesc = data.error || 'Email / Token Invalid atau Kedaluwarsa';
           container.innerHTML = `<div class="text-center text-danger py-5 small"><i class="fa-solid fa-circle-exclamation fa-2x mb-2 text-danger"></i><br><strong>${errDesc}</strong></div>`;
           showToast(errDesc, 'fa-solid fa-triangle-exclamation text-danger');
           return;
         }
+
+        // Persist rotated refresh_token and detected auth_mode so future calls never fail
+        let accChanged = false;
+        if (data.refresh_token && data.refresh_token !== acc.refresh_token) {
+          acc.refresh_token = data.refresh_token;
+          accChanged = true;
+        }
+        if (data.auth_mode && data.auth_mode !== acc.auth_mode) {
+          acc.auth_mode = data.auth_mode;
+          accChanged = true;
+        }
+        if (accChanged) saveOutlookAccountsStorage();
 
         currentInboxMessages = data.messages || [];
         renderCurrentMessages();
@@ -5291,14 +5821,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const data = await safeFetchJson('/api/mail/message', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message_id: msgId, refresh_token: acc.refresh_token, client_id: acc.client_id })
+          body: JSON.stringify({ email: acc.email, message_id: msgId, refresh_token: acc.refresh_token, client_id: acc.client_id, auth_mode: acc.auth_mode || '' })
         });
 
         if (!data.ok) {
-          let errDesc = 'Email / Token Invalid atau Gagal Memuat Surat';
+          let errDesc = data.error || 'Email / Token Invalid atau Gagal Memuat Surat';
           reader.innerHTML = `<div class="text-center text-danger my-auto"><i class="fa-solid fa-circle-exclamation fa-2x mb-2 text-danger"></i><br><strong>${errDesc}</strong></div>`;
           showToast(errDesc, 'fa-solid fa-triangle-exclamation text-danger');
           return;
+        }
+
+        if (data.refresh_token && data.refresh_token !== acc.refresh_token) {
+          acc.refresh_token = data.refresh_token;
+          saveOutlookAccountsStorage();
         }
 
         const otp = extractOtpCode(data.subject, '', data.body);
@@ -6442,23 +6977,27 @@ def api_check_single_outlook():
 @app.route("/api/mail/inbox", methods=["POST"])
 def api_mail_inbox():
     payload = request.get_json(force=True)
+    email = payload.get("email", "")
     refresh_token = payload.get("refresh_token", "")
     client_id = payload.get("client_id", DEFAULT_CLIENT_ID)
     proxy = payload.get("proxy") or None
+    auth_mode = payload.get("auth_mode", "")
 
-    data = fetch_inbox_messages(refresh_token=refresh_token, client_id=client_id, proxy=proxy, top=40)
+    data = fetch_inbox_messages(refresh_token=refresh_token, client_id=client_id, proxy=proxy, top=40, email=email, auth_mode=auth_mode)
     return jsonify(data)
 
 @app.route("/mail/message", methods=["POST"])
 @app.route("/api/mail/message", methods=["POST"])
 def api_mail_message():
     payload = request.get_json(force=True)
+    email = payload.get("email", "")
     message_id = payload.get("message_id", "")
     refresh_token = payload.get("refresh_token", "")
     client_id = payload.get("client_id", DEFAULT_CLIENT_ID)
     proxy = payload.get("proxy") or None
+    auth_mode = payload.get("auth_mode", "")
 
-    data = fetch_message_detail(message_id=message_id, refresh_token=refresh_token, client_id=client_id, proxy=proxy)
+    data = fetch_message_detail(message_id=message_id, refresh_token=refresh_token, client_id=client_id, proxy=proxy, email=email, auth_mode=auth_mode)
     return jsonify(data)
 
 @app.route("/api/oauth/device/start", methods=["POST"])
